@@ -23,6 +23,16 @@ const MAX_FUTURE_RELEASE_INTERVAL: usize = 999_999_999;
 const MAX_EXACT_SIZE_DIGITS: u32 = usize::MAX.ilog10();
 const MAX_EXACT_INTEGER_DIGITS: u32 = i64::MAX.ilog10();
 
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
 impl<'a> Request<Cow<'a, str>> {
     pub fn parse(bytes: &mut Iter<'a, u8>) -> Result<Request<Cow<'a, str>>, Error> {
         let mut parser = Rfc5321Parser::new(bytes);
@@ -438,7 +448,11 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
                     let value = value.data;
 
                     return Ok(match value.len() {
-                        1..=MAX_ADDRESS_LEN if at_count == 1 && lp_len > 0 => Some(value),
+                        1..=MAX_ADDRESS_LEN
+                            if at_count == 1 && lp_len > 0 && value.len() > lp_len + 1 =>
+                        {
+                            Some(value)
+                        }
                         10 if at_count == 0 && value.eq_ignore_ascii_case("postmaster") => {
                             Some("".into())
                         }
@@ -464,7 +478,10 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
                         let value = value.data;
 
                         let is_valid = value.is_empty()
-                            || value.len() <= MAX_ADDRESS_LEN && at_count == 1 && lp_len > 0;
+                            || value.len() <= MAX_ADDRESS_LEN
+                                && at_count == 1
+                                && lp_len > 0
+                                && value.len() > lp_len + 1;
 
                         return Ok(is_valid.then_some(value));
                     }
@@ -475,7 +492,10 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
                     let value = value.data;
 
                     let is_valid = value.is_empty()
-                        || value.len() <= MAX_ADDRESS_LEN && at_count == 1 && lp_len > 0;
+                        || value.len() <= MAX_ADDRESS_LEN
+                            && at_count == 1
+                            && lp_len > 0
+                            && value.len() > lp_len + 1;
 
                     return Ok(is_valid.then_some(value));
                 }
@@ -814,6 +834,40 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
         })
     }
 
+    #[allow(clippy::while_let_on_iterator)]
+    fn limited_integer(&mut self, max_digits: u32, allow_sign: bool) -> Result<i64, Error> {
+        let mut value: i64 = 0;
+        let mut digits = 0;
+        let mut multiplier = 1;
+
+        while let Some(&ch) = self.bytes.next() {
+            let digit = ch.wrapping_sub(b'0');
+            if digit < 10 {
+                if digits == max_digits {
+                    self.stop_char = ch;
+                    return Ok(i64::MAX);
+                }
+                value = value * 10 + digit as i64;
+                digits += 1;
+            } else if digits == 0 && allow_sign && (ch == b'-' || ch == b'+') {
+                if ch == b'-' {
+                    multiplier = -1;
+                }
+            } else if ch != b'\r' && (ch != b' ' || digits != 0) {
+                self.stop_char = ch;
+                return Ok(if digits != 0 {
+                    value * multiplier
+                } else {
+                    i64::MAX
+                });
+            }
+        }
+
+        Err(Error::NeedsMoreData {
+            bytes_left: self.bytes_left,
+        })
+    }
+
     #[inline(never)]
     fn integer_saturating(&mut self, value: i64, digit: u8, multiplier: i64) -> Result<i64, Error> {
         let mut value = value.saturating_mul(10).saturating_add(digit as i64);
@@ -855,6 +909,10 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
     }
 
     pub fn timestamp(&mut self) -> Result<i64, Error> {
+        self.timestamp_impl(true)
+    }
+
+    fn timestamp_impl(&mut self, allow_secfrac: bool) -> Result<i64, Error> {
         let mut dt = [0u32; 8];
         let mut zone_multiplier = 1;
         let mut pos = 0;
@@ -883,7 +941,7 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
                 b':' if pos == 3 || pos == 4 || pos == 6 => {
                     pos += 1;
                 }
-                b'.' if pos == 5 && !in_secfrac => {
+                b'.' if allow_secfrac && pos == 5 && !in_secfrac => {
                     in_secfrac = true;
                 }
                 b'Z' | b'z' if pos == 5 => {
@@ -894,7 +952,7 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
                     return Ok(
                         if pos >= 7
                             && (1..=12).contains(&dt[1])
-                            && (1..=31).contains(&dt[2])
+                            && (1..=days_in_month(dt[0], dt[1])).contains(&dt[2])
                             && dt[3] <= 23
                             && dt[4] <= 59
                             && dt[5] <= 60
@@ -976,22 +1034,27 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
                     }
                 }
                 BY if self.stop_char == b'=' => {
-                    let time = self.integer()?;
+                    let time = self.limited_integer(9, false)?;
                     if time != i64::MAX && self.stop_char == b';' {
-                        params.flags |= match self.hashed_value()? {
-                            N if self.stop_char.is_ascii_whitespace() => MAIL_BY_NOTIFY,
+                        let (flag, require_positive) = match self.hashed_value()? {
+                            N if self.stop_char.is_ascii_whitespace() => (MAIL_BY_NOTIFY, false),
                             NT if self.stop_char.is_ascii_whitespace() => {
-                                MAIL_BY_NOTIFY | MAIL_BY_TRACE
+                                (MAIL_BY_NOTIFY | MAIL_BY_TRACE, false)
                             }
-                            R if self.stop_char.is_ascii_whitespace() => MAIL_BY_RETURN,
+                            R if self.stop_char.is_ascii_whitespace() => (MAIL_BY_RETURN, true),
                             RT if self.stop_char.is_ascii_whitespace() => {
-                                MAIL_BY_RETURN | MAIL_BY_TRACE
+                                (MAIL_BY_RETURN | MAIL_BY_TRACE, true)
                             }
                             _ => {
                                 self.seek_lf()?;
                                 return Err(Error::InvalidParameter { param: "BY" });
                             }
                         };
+                        if require_positive && time == 0 {
+                            self.seek_lf()?;
+                            return Err(Error::InvalidParameter { param: "BY" });
+                        }
+                        params.flags |= flag;
                         params.by = time;
                     } else {
                         self.seek_lf()?;
@@ -1096,7 +1159,10 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
                 }
                 MT_PRIORITY if self.stop_char == b'=' => {
                     let priority = self.integer()?;
-                    if priority != i64::MAX && self.stop_char.is_ascii_whitespace() {
+                    if priority != i64::MAX
+                        && (-9..=9).contains(&priority)
+                        && self.stop_char.is_ascii_whitespace()
+                    {
                         params.mt_priority = priority;
                     } else {
                         self.seek_lf()?;
@@ -1165,24 +1231,21 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
             let key = self.hashed_value_long()?;
             match key {
                 NOTIFY if self.stop_char == b'=' => loop {
+                    let has_never = params.flags & RCPT_NOTIFY_NEVER != 0;
+                    let has_other = params.flags
+                        & (RCPT_NOTIFY_SUCCESS | RCPT_NOTIFY_FAILURE | RCPT_NOTIFY_DELAY)
+                        != 0;
                     match self.hashed_value_long()? {
-                        NEVER
-                            if (params.flags
-                                & (RCPT_NOTIFY_NEVER
-                                    | RCPT_NOTIFY_SUCCESS
-                                    | RCPT_NOTIFY_FAILURE
-                                    | RCPT_NOTIFY_DELAY))
-                                == 0 =>
-                        {
+                        NEVER if !has_never && !has_other => {
                             params.flags |= RCPT_NOTIFY_NEVER;
                         }
-                        SUCCESS => {
+                        SUCCESS if !has_never => {
                             params.flags |= RCPT_NOTIFY_SUCCESS;
                         }
-                        FAILURE => {
+                        FAILURE if !has_never => {
                             params.flags |= RCPT_NOTIFY_FAILURE;
                         }
-                        DELAY => {
+                        DELAY if !has_never => {
                             params.flags |= RCPT_NOTIFY_DELAY;
                         }
                         _ => {
@@ -1192,7 +1255,7 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
                     }
                     if self.stop_char.is_ascii_whitespace() {
                         break;
-                    } else if self.stop_char != b',' {
+                    } else if self.stop_char != b',' || params.flags & RCPT_NOTIFY_NEVER != 0 {
                         self.seek_lf()?;
                         return Err(Error::InvalidParameter { param: "NOTIFY" });
                     }
@@ -1214,9 +1277,9 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
                     }
                 }
                 RRVS if self.stop_char == b'=' => {
-                    let time = self.timestamp()?;
-                    if time != i64::MAX && self.stop_char.is_ascii_whitespace()
-                        || self.stop_char == b';'
+                    let time = self.timestamp_impl(false)?;
+                    if time != i64::MAX
+                        && (self.stop_char.is_ascii_whitespace() || self.stop_char == b';')
                     {
                         let is_reject = self.stop_char != b';'
                             || match self.hashed_value()? {
@@ -1938,6 +2001,48 @@ mod tests {
                 "MAIL FROM:<> SIZE=",
                 Err(Error::InvalidParameter { param: "SIZE" }),
             ),
+            ("MAIL FROM:<a@>", Err(Error::InvalidSenderAddress)),
+            ("RCPT TO:<a@>", Err(Error::InvalidRecipientAddress)),
+            (
+                "MAIL FROM:<> BY=0;R",
+                Err(Error::InvalidParameter { param: "BY" }),
+            ),
+            (
+                "MAIL FROM:<> BY=0000000001;N",
+                Err(Error::InvalidParameter { param: "BY" }),
+            ),
+            (
+                "MAIL FROM:<> MT-PRIORITY=10",
+                Err(Error::InvalidParameter {
+                    param: "MT-PRIORITY",
+                }),
+            ),
+            (
+                "MAIL FROM:<> MT-PRIORITY=-10",
+                Err(Error::InvalidParameter {
+                    param: "MT-PRIORITY",
+                }),
+            ),
+            (
+                "RCPT TO:<a@example.org> NOTIFY=NEVER,SUCCESS",
+                Err(Error::InvalidParameter { param: "NOTIFY" }),
+            ),
+            (
+                "RCPT TO:<a@example.org> RRVS=;C",
+                Err(Error::InvalidParameter { param: "RRVS" }),
+            ),
+            (
+                "RCPT TO:<a@example.org> RRVS=;R",
+                Err(Error::InvalidParameter { param: "RRVS" }),
+            ),
+            (
+                "MAIL FROM:<> HOLDUNTIL=2030-02-30T00:00:00Z",
+                Err(Error::InvalidParameter { param: "HOLDUNTIL" }),
+            ),
+            (
+                "RCPT TO:<a@example.org> RRVS=2024-01-01T00:00:00.5Z",
+                Err(Error::InvalidParameter { param: "RRVS" }),
+            ),
             (
                 "MAIL FROM:<> BY=120;R",
                 Ok(Request::Mail {
@@ -1962,25 +2067,11 @@ mod tests {
             ),
             (
                 "MAIL FROM:<> BY=-10;RT",
-                Ok(Request::Mail {
-                    from: MailFrom {
-                        address: "".into(),
-                        by: -10,
-                        flags: MAIL_BY_RETURN | MAIL_BY_TRACE,
-                        ..Default::default()
-                    },
-                }),
+                Err(Error::InvalidParameter { param: "BY" }),
             ),
             (
                 "MAIL FROM:<> BY=+22;NT",
-                Ok(Request::Mail {
-                    from: MailFrom {
-                        address: "".into(),
-                        by: 22,
-                        flags: MAIL_BY_NOTIFY | MAIL_BY_TRACE,
-                        ..Default::default()
-                    },
-                }),
+                Err(Error::InvalidParameter { param: "BY" }),
             ),
             (
                 "MAIL FROM:<> BY=120",
