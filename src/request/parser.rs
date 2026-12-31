@@ -772,25 +772,18 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
 
     #[inline(never)]
     fn size_saturating(&mut self, value: usize, digit: u8) -> Result<usize, Error> {
+        // Once saturated, the value must stay at usize::MAX (the sentinel
+        // callers reject); further digits must not wrap it back to a small
+        // number.
         let mut value = value.saturating_mul(10).saturating_add(digit as usize);
         for &ch in &mut self.bytes {
             match ch {
                 b'0'..=b'9' => {
-                    value = if value != usize::MAX {
-                        value
-                            .saturating_mul(10)
-                            .saturating_add((ch - b'0') as usize)
-                    } else {
-                        (ch - b'0') as usize
-                    };
+                    value = value
+                        .saturating_mul(10)
+                        .saturating_add((ch - b'0') as usize);
                 }
                 b'\r' => (),
-                b' ' => {
-                    if value != usize::MAX {
-                        self.stop_char = b' ';
-                        return Ok(value);
-                    }
-                }
                 _ => {
                     self.stop_char = ch;
                     return Ok(value);
@@ -870,28 +863,14 @@ impl<'x, 'y> Rfc5321Parser<'x, 'y> {
 
     #[inline(never)]
     fn integer_saturating(&mut self, value: i64, digit: u8, multiplier: i64) -> Result<i64, Error> {
+        // As in size_saturating, a saturated value stays at the i64::MAX
+        // sentinel instead of wrapping back into a small in-range number.
         let mut value = value.saturating_mul(10).saturating_add(digit as i64);
-        let mut multiplier = multiplier;
-
         for &ch in &mut self.bytes {
             match ch {
                 b'0'..=b'9' => {
-                    value = if value != i64::MAX {
-                        value.saturating_mul(10).saturating_add((ch - b'0') as i64)
-                    } else {
-                        (ch - b'0') as i64
-                    };
+                    value = value.saturating_mul(10).saturating_add((ch - b'0') as i64);
                 }
-                b' ' => {
-                    if value != i64::MAX {
-                        self.stop_char = b' ';
-                        return Ok(value * multiplier);
-                    }
-                }
-                b'-' if value == i64::MAX => {
-                    multiplier = -1;
-                }
-                b'+' if value == i64::MAX => (),
                 b'\r' => (),
                 _ => {
                     self.stop_char = ch;
@@ -1659,6 +1638,20 @@ mod tests {
                     syntax: "BDAT chunk-size [LAST]",
                 }),
             ),
+            (
+                // Overflowing chunk sizes must not wrap around to a small
+                // value once saturation is reached.
+                "BDAT 999999999999999999995",
+                Err(Error::SyntaxError {
+                    syntax: "BDAT chunk-size [LAST]",
+                }),
+            ),
+            (
+                "BDAT 999999999999999999995 LAST",
+                Err(Error::SyntaxError {
+                    syntax: "BDAT chunk-size [LAST]",
+                }),
+            ),
             // AUTH
             (
                 "AUTH GSSAPI",
@@ -2001,6 +1994,10 @@ mod tests {
                 "MAIL FROM:<> SIZE=",
                 Err(Error::InvalidParameter { param: "SIZE" }),
             ),
+            (
+                "MAIL FROM:<> SIZE=999999999999999999995",
+                Err(Error::InvalidParameter { param: "SIZE" }),
+            ),
             ("MAIL FROM:<a@>", Err(Error::InvalidSenderAddress)),
             ("RCPT TO:<a@>", Err(Error::InvalidRecipientAddress)),
             (
@@ -2019,6 +2016,18 @@ mod tests {
             ),
             (
                 "MAIL FROM:<> MT-PRIORITY=-10",
+                Err(Error::InvalidParameter {
+                    param: "MT-PRIORITY",
+                }),
+            ),
+            (
+                "MAIL FROM:<> MT-PRIORITY=99999999999999999993",
+                Err(Error::InvalidParameter {
+                    param: "MT-PRIORITY",
+                }),
+            ),
+            (
+                "MAIL FROM:<> MT-PRIORITY=-99999999999999999993",
                 Err(Error::InvalidParameter {
                     param: "MT-PRIORITY",
                 }),
